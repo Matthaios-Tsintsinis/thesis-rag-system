@@ -663,8 +663,15 @@ def kept_on_drive(drive_path: Path, local_dir: Path | None, every: float = 300.0
             _copy_whole(local, backup)
 
     def keep_copying() -> None:
+        # A copy that fails (Drive full, the mount gone for a moment) is said and tried again at
+        # the next interval: the rows are safe on the VM's disk, and the copies resume once Drive
+        # can take them. Before 2026-12-01 one failed copy stopped them for the rest of the cell.
         while not stop.wait(every):
-            copy_now()
+            try:
+                copy_now()
+            except OSError as e:
+                print(f"[drive] copy to {backup} failed ({e}); the rows are safe on the VM's disk, "
+                      f"trying again in {every:.0f} s", flush=True)
 
     copier = threading.Thread(target=keep_copying, daemon=True)
     copier.start()

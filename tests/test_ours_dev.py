@@ -208,6 +208,32 @@ class TestKeptOnDrive(unittest.TestCase):
             with dev_ours.kept_on_drive(drive, Path(td) / "new_vm", every=60) as path:
                 self.assertEqual(path.read_text(encoding="utf-8"), "old row\n")
 
+    def test_a_failed_copy_does_not_stop_the_later_ones(self):
+        """A full Drive (2026-12-01) made one copy fail, and the copier stopped for good. It must
+        say so and try again at the next interval, so the copies resume once Drive has room."""
+        real = dev_ours._copy_whole
+        calls = {"n": 0}
+
+        def flaky(source, target):
+            calls["n"] += 1
+            if calls["n"] <= 2 and target.name.endswith(".bak"):
+                raise OSError(28, "No space left on device")
+            real(source, target)
+
+        with tempfile.TemporaryDirectory() as td:
+            drive = Path(td) / "drive" / "v0" / "cell.jsonl"
+            drive.parent.mkdir(parents=True)
+            out = io.StringIO()
+            with mock.patch.object(dev_ours, "_copy_whole", flaky), contextlib.redirect_stdout(out):
+                with dev_ours.kept_on_drive(drive, Path(td) / "vm", every=0.01) as path:
+                    path.write_text("row\n", encoding="utf-8")
+                    deadline = time.time() + 5
+                    while not dev_ours.backup_of(drive).exists() and time.time() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(dev_ours.backup_of(drive).read_text(encoding="utf-8"), "row\n")
+            self.assertIn("No space left on device", out.getvalue())
+            self.assertEqual(drive.read_text(encoding="utf-8"), "row\n")
+
 
 class TestNoGold(unittest.TestCase):
     """The held-out questions with their gold paragraphs gone: nothing in the corpus answers them."""
