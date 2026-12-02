@@ -77,6 +77,7 @@ class HybridRRFSystem(BaseSystem):
 
     def index(self, corpus_path: Path) -> None:
         """Build or load the chunk pool, the dense index and the BM25 model."""
+        self._empty_corpus = False
         import faiss
         from rank_bm25 import BM25Okapi
 
@@ -117,7 +118,9 @@ class HybridRRFSystem(BaseSystem):
         docs = list(walk_corpus(corpus_path, min_chars=chunker_cfg.min_chars_per_doc))
         self.chunks = chunk_corpus(docs, chunker_cfg)
         if not self.chunks:
-            raise RuntimeError(f"No chunks produced from {corpus_path}")
+            # Every document under the filter: nothing to index, nothing to retrieve.
+            self._index_nothing(corpus_path)
+            return
 
         # Dense leg: embed every chunk and index by inner product.
         # harness choice: exact search at this scale
@@ -157,6 +160,8 @@ class HybridRRFSystem(BaseSystem):
     def retrieve(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
         """Fuse the dense and BM25 top-50 lists and return the top-k chunks."""
         self._require_indexed()
+        if self._empty_corpus:
+            return []
         assert self._resolved is not None
         cfg = self.config.retrieval
         # Top-15 to the reader unless the caller asks for another depth.

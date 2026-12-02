@@ -140,6 +140,9 @@ class BaseSystem(ABC):
         # Chunking systems (M2/M3/M4) fill this during index(); M1 leaves
         # it empty. Declared here so provenance stamping finds it.
         self.chunks: list[Chunk] = []
+        # True while the current unit's corpus is one the system's own
+        # document filter leaves empty (see _index_nothing).
+        self._empty_corpus: bool = False
 
     @abstractmethod
     def index(self, corpus_path: Path) -> None:
@@ -192,7 +195,7 @@ class BaseSystem(ABC):
             BASE_ANSWER_SYSTEM_PROMPT + "\n" + user_prompt,
             tokenizer_name=EVIDENCE_TOKEN_BUDGET_TOKENIZER,
         )
-        return PreparedQuery(
+        prepared = PreparedQuery(
             query=query,
             retrieved=retrieved,
             packed=packed,
@@ -204,6 +207,23 @@ class BaseSystem(ABC):
             n_retrieval_calls=1,
             prepare_s=self._now() - t0,
         )
+        # A corpus the filter left empty: the row says so.
+        if self._empty_corpus:
+            prepared.extra["empty_corpus"] = True
+        return prepared
+
+    def _index_nothing(self, corpus_path: Path) -> None:
+        """A corpus every document of which is under the system's own min_chars_per_doc:
+        index nothing. retrieve() then returns nothing and the reader answers from the
+        system's own prompt with an empty evidence block, as a retriever over an empty
+        index would. Before 2026-12-04 this raised and stopped the cell; the registered
+        samples never held such a corpus, HotpotQA's full dev set does."""
+        print(f"[{self.system_id}] every document in {corpus_path} is under "
+              f"{self.config.chunking.min_chars_per_doc} characters: nothing to index; "
+              "the reader gets no evidence")
+        self.chunks = []
+        self._empty_corpus = True
+        self._indexed = True
 
     def finish(
         self,

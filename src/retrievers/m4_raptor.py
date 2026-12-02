@@ -183,6 +183,7 @@ class RaptorSystem(BaseSystem):
 
     def index(self, corpus_path: Path) -> None:
         """Load the substrate from cache, or chunk, embed, build and save it."""
+        self._empty_corpus = False
         m4 = self.config.m4
         # M4 does not rerank; the paper's pipeline has none.
         self._resolved = resolve_components(m4, self.config, default_reranker=None)
@@ -220,7 +221,11 @@ class RaptorSystem(BaseSystem):
         docs = list(walk_corpus(corpus_path, min_chars=chunker_cfg.min_chars_per_doc))
         self.chunks = chunk_corpus(docs, chunker_cfg)
         if not self.chunks:
-            raise RuntimeError(f"No chunks produced from {corpus_path}")
+            # Every document under the filter: no tree, nothing cached, nothing to retrieve.
+            self._index_stats = {"empty_corpus": True, "flat_n_chunks": 0, "flat_n_summaries": 0}
+            self._last_trace = {}
+            self._index_nothing(corpus_path)
+            return
 
         self.chunk_embeddings = embed_texts(
             [c.text for c in self.chunks], model_name=embedder_id
@@ -427,6 +432,9 @@ class RaptorSystem(BaseSystem):
     def retrieve(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
         """Rank every node by cosine and fill the token budget, or take top-k."""
         self._require_indexed()
+        if self._empty_corpus:
+            self._last_trace = {}
+            return []
         assert self._resolved is not None
         assert self._flat is not None and self._tree is not None
         m4 = self.config.m4

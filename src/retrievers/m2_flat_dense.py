@@ -50,6 +50,7 @@ class FlatDenseSystem(BaseSystem):
 
     def index(self, corpus_path: Path) -> None:
         """Chunk and embed the corpus, or load the cached index for it."""
+        self._empty_corpus = False
         import faiss
 
         # M2 overrides no component, so the None path gives the shared
@@ -89,7 +90,9 @@ class FlatDenseSystem(BaseSystem):
         docs = list(walk_corpus(corpus_path, min_chars=chunker_cfg.min_chars_per_doc))
         self.chunks = chunk_corpus(docs, chunker_cfg)
         if not self.chunks:
-            raise RuntimeError(f"No chunks produced from {corpus_path}")
+            # Every document under the filter: nothing to index, nothing to retrieve.
+            self._index_nothing(corpus_path)
+            return
 
         # Embed every chunk and build the exact inner-product index.
         # exact FAISS IndexFlatIP
@@ -123,6 +126,8 @@ class FlatDenseSystem(BaseSystem):
     def retrieve(self, query: str, k: int | None = None) -> list[RetrievedChunk]:
         """Embed the query and return its top-k chunks by cosine score."""
         self._require_indexed()
+        if self._empty_corpus:
+            return []
         assert self._resolved is not None
         # k defaults to the natural top-15 the reader gets; callers who
         # want a deeper ranking pass an explicit k.
