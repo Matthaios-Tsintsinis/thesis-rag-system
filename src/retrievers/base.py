@@ -154,16 +154,22 @@ class BaseSystem(ABC):
 
     def answer(self, query: str, k: int | None = None) -> AnswerResult:
         """Retrieve, pack, generate and wrap the result; M1 overrides this."""
-        from ..models import generate
+        from .. import models
 
         # harness choice: one reader across all systems (METHODS §D)
         prepared = self.prepare(query, k=k)
-        ans = generate(
+        n_retries = len(models.GENERATE_RETRIES)
+        ans = models.generate(
             system_prompt=prepared.system_prompt,
             user_prompt=prepared.user_prompt,
             cfg=self.config.generation,
         )
-        return self.finish(prepared, ans)
+        result = self.finish(prepared, ans)
+        # A reader call that ran out of GPU memory and was retried with more room
+        # (models._generate_with_room): the same answer, and the row says how.
+        if len(models.GENERATE_RETRIES) > n_retries:
+            result.extra["generate_retry"] = models.GENERATE_RETRIES[-1]["step"]
+        return result
 
     def retrieve_for_scoring(
         self, query: str, depth: int = SCORING_RANKING_DEPTH
@@ -216,7 +222,7 @@ class BaseSystem(ABC):
         """A corpus every document of which is under the system's own min_chars_per_doc:
         index nothing. retrieve() then returns nothing and the reader answers from the
         system's own prompt with an empty evidence block, as a retriever over an empty
-        index would. Before 2026-12-04 this raised and stopped the cell; the registered
+        index would. Before 2026-12-02 this raised and stopped the cell; the registered
         samples never held such a corpus, HotpotQA's full dev set does."""
         print(f"[{self.system_id}] every document in {corpus_path} is under "
               f"{self.config.chunking.min_chars_per_doc} characters: nothing to index; "

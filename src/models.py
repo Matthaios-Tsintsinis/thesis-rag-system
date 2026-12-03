@@ -14,6 +14,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import functools
 import time
+import weakref
 from typing import Any
 
 import numpy as np
@@ -30,12 +31,20 @@ from .config import (
 # --- Embedder -------------------------------------------------------------
 
 
+# Every embedder this process has loaded, so a reader call that runs out of GPU memory can
+# move them off the GPU for its retry (_generate_with_room). Weak: the cache alone decides
+# what stays loaded.
+_LOADED_EMBEDDERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
 @functools.lru_cache(maxsize=2)
 def load_embedder(model_name: str = EMBEDDER_MODEL) -> Any:
     """Load a SentenceTransformer, one instance per model name."""
     from sentence_transformers import SentenceTransformer
 
-    return SentenceTransformer(model_name)
+    model = SentenceTransformer(model_name)
+    _LOADED_EMBEDDERS.add(model)
+    return model
 
 
 def embed_texts(texts: list[str], model_name: str = EMBEDDER_MODEL) -> np.ndarray:
@@ -290,18 +299,92 @@ def _generate_local(
     # Build the chat prompt and generate the continuation.
     prompt_text = chat_text(tokenizer, system_prompt, user_prompt)
     inputs = tokenizer(prompt_text, return_tensors="pt").to(model.device)
-    with torch.no_grad():
-        out = model.generate(
-            **inputs,
-            max_new_tokens=cfg.max_new_tokens,
-            do_sample=cfg.temperature > 0,
-            temperature=max(cfg.temperature, 1e-5),
-            top_p=cfg.top_p,
-            pad_token_id=tokenizer.eos_token_id,
-        )
+
+    def run(**room: Any) -> Any:
+        with torch.no_grad():
+            return model.generate(
+                **inputs,
+                max_new_tokens=cfg.max_new_tokens,
+                do_sample=cfg.temperature > 0,
+                temperature=max(cfg.temperature, 1e-5),
+                top_p=cfg.top_p,
+                pad_token_id=tokenizer.eos_token_id,
+                **room,
+            )
+
+    try:
+        out = run()
+    except _out_of_memory_error(torch):
+        # Retried outside the handler, so the failed attempt's tensors can be freed.
+        out = None
+    if out is None:
+        out = _generate_with_room(run, n_prompt_tokens=int(inputs["input_ids"].shape[1]))
     # Decode only the generated span, after the prompt.
     generated = out[0, inputs["input_ids"].shape[1] :]
     return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+
+# One record per reader call that ran out of GPU memory and was retried with more room
+# (_generate_with_room); the answer path marks that call's row from it.
+GENERATE_RETRIES: list[dict] = []
+
+# The ways to give a retried call more room, in order. Each only moves tensors between the
+# GPU and the CPU: the reader, its weights, the prompt, the decoding and every value it
+# computes stay those of the first attempt, so the answer is the one a GPU with room for
+# the prompt would give on this hardware.
+#   embedders_off_gpu   every loaded embedder goes to the CPU for the call (bge-m3 holds
+#                       about 2 GiB beside the reader) and comes back after it
+#   kv_cache_offloaded  also keeps the KV cache in CPU memory between layers
+#                       (transformers' "offloaded" cache: DynamicCache(offloading=True))
+RETRY_STEPS: tuple[tuple[str, dict], ...] = (
+    ("embedders_off_gpu", {}),
+    ("kv_cache_offloaded", {"cache_implementation": "offloaded"}),
+)
+
+
+def _out_of_memory_error(torch: Any) -> type:
+    """torch's CUDA out-of-memory exception, under its current or its older name."""
+    return getattr(torch, "OutOfMemoryError", None) or torch.cuda.OutOfMemoryError
+
+
+def _generate_with_room(run: Any, *, n_prompt_tokens: int) -> Any:
+    """Retry a reader call that ran out of GPU memory, through RETRY_STEPS, and return the
+    first output that fits. A call too long for every step raises, and the cell stops as it
+    did before, its rows kept for --resume. Only a call that ran out of memory comes here:
+    every other call runs exactly as it always did.
+
+    The registered samples never needed this. NarrativeQA's test split holds movie scripts
+    whose 200-word chunks run to ~1,000 tokens each, so M2's and M3's fifteen-chunk prompts
+    reach ~20,000 tokens, more than the L4 holds beside the reader and bge-m3."""
+    import gc
+
+    import torch
+
+    oom = _out_of_memory_error(torch)
+    parked = [(m, m.device) for m in list(_LOADED_EMBEDDERS)
+              if getattr(getattr(m, "device", None), "type", None) == "cuda"]
+    for m, _ in parked:
+        m.to("cpu")
+    try:
+        for step, room in RETRY_STEPS:
+            gc.collect()
+            torch.cuda.empty_cache()
+            print(f"[generate] a {n_prompt_tokens}-token prompt ran out of GPU memory; retrying "
+                  f"with {step.replace('_', ' ')} (reader, prompt and decoding unchanged)", flush=True)
+            try:
+                out = run(**room)
+            except oom:
+                continue
+            except (TypeError, ValueError) as e:
+                raise RuntimeError(f"[generate] a {n_prompt_tokens}-token prompt ran out of GPU memory "
+                                   f"and this transformers refuses the {step} retry: {e}") from None
+            GENERATE_RETRIES.append({"n_prompt_tokens": n_prompt_tokens, "step": step})
+            return out
+    finally:
+        for m, device in parked:
+            m.to(device)
+    raise RuntimeError(f"[generate] a {n_prompt_tokens}-token prompt does not fit on this GPU even with "
+                       f"{' and '.join(s for s, _ in RETRY_STEPS)}; the cell stops, its rows kept for --resume")
 
 
 def deterministic_batch_order(lengths: list[int]) -> tuple[list[int], list[int]]:
