@@ -24,6 +24,11 @@ hotpotqa_full (every HotpotQA dev question, distractor setting), into the full r
 bank (ours_v20_full), every tree in ours' own cache (THESIS_CACHE_DIR ending in
 cache_ours_full).
 
+The ablation (v20.4): `ablation --arm ARM --benchmark hotpotqa_full` (the fairness arm,
+m4_evidence, also narrativeqa_test), into the ablation's bank (ours_v20_ablation/<arm>),
+reading the full round's trees (cache_ours_full; the fairness arm, M4's in
+cache_baselines_full).
+
 Held-out data: HotpotQA validation questions outside the registered 1,000
 (both variants) and NarrativeQA validation stories outside the registered 40.
 Three draws, which never meet: a, the first; b, larger, for development once a
@@ -85,6 +90,18 @@ SPLITS = {"narrativeqa_test": "test"}
 # this cache of its own: M4's banked cache keeps only trees M4 built, and M4's full cells can
 # later build theirs cold, as the cold-tree gate demands.
 FULL_CACHE = "cache_ours_full"
+# The ablation (v20.4; the operator, 2026-12-07): one cell per arm and benchmark, in a bank of
+# its own with a directory per arm. Every arm runs on HotpotQA's dev set; the fairness arm on
+# NarrativeQA's test split too. The arms read the full round's trees (FULL_CACHE); the fairness
+# arm reads M4's, where M4's full cells built them.
+ABLATION_BANK = "ours_v20_ablation"
+ABLATION_BENCHMARKS = {"m4_evidence": ("hotpotqa_full", "narrativeqa_test")}
+BASELINES_FULL_CACHE = "cache_baselines_full"
+
+
+def ablation_benchmarks(arm: str) -> tuple:
+    """The benchmarks an arm runs on."""
+    return ABLATION_BENCHMARKS.get(arm, ("hotpotqa_full",))
 
 
 def generator_config(generator: str):
@@ -839,6 +856,62 @@ def scored_cell(benchmark: str, bank: Path, local_dir: Path | None = None, run=N
     print(f"[scored] {benchmark}: complete, rows and summary in {cell_bank}")
 
 
+def ablation_cell(arm: str, benchmark: str, bank: Path, local_dir: Path | None = None, run=None) -> None:
+    """One cell of the ablation: the runner's own command (OURS, the benchmark's split, the reader,
+    --resume) with the arm named in the runner's environment alone, into bank/<arm>, on the VM's
+    disk with Drive copies when local_dir is given. The model in the tree must be the full
+    round's; the removals read the full round's trees, the fairness arm M4's. A finished cell is
+    skipped, never run again; rows of another arm or code are never resumed."""
+    import subprocess
+
+    from ours.model import BASE_FINGERPRINT, ablation_settings, code_fingerprint
+    from scripts.report_ours import FULL_CODE, SAME_OUTPUTS
+    from src import paths
+
+    if settings.ABLATION:
+        raise SystemExit(f"[ablation] REFUSED: this process already runs arm {settings.ABLATION} "
+                         "(THESIS_OURS_ABLATION is set); unset it: the cell names the arm for the runner alone")
+    ablation_settings(arm)
+    if Path(bank).name != ABLATION_BANK:
+        raise SystemExit(f"[ablation] REFUSED: {bank} is not the ablation's bank (.../outputs/{ABLATION_BANK})")
+    if benchmark not in ablation_benchmarks(arm):
+        raise SystemExit(f"[ablation] REFUSED: {arm} runs on {' and '.join(ablation_benchmarks(arm))}, "
+                         f"not {benchmark}")
+    frozen = FULL_CODE["ours_v20_full"]
+    if SAME_OUTPUTS.get(BASE_FINGERPRINT, BASE_FINGERPRINT) != frozen:
+        raise SystemExit(f"[ablation] REFUSED: the model in this tree is {BASE_FINGERPRINT}; the arms take "
+                         f"parts out of the full round's model, {frozen}. Check out its commit.")
+    wanted = BASELINES_FULL_CACHE if arm == "m4_evidence" else FULL_CACHE
+    if paths.cache_dir().name != wanted:
+        raise SystemExit(f"[ablation] REFUSED: the cache is {paths.cache_dir()}. {arm} reads "
+                         + ("M4's own trees" if arm == "m4_evidence" else "the full round's trees")
+                         + f": set THESIS_CACHE_DIR to .../thesis_rag/{wanted}")
+    code = code_fingerprint(arm)
+    cell_bank = Path(bank) / arm
+    split = split_of(benchmark)
+    out = cell_bank / f"{benchmark}_OURS_{split}.jsonl"
+    summary = out.with_suffix(".summary.json")
+    if summary.exists():
+        print(f"[ablation] {arm} {benchmark}: complete, {summary}; a cell runs once")
+        return
+    run = run or subprocess.run
+    cell_bank.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, THESIS_OURS_ABLATION=arm)
+    with kept_on_drive(out, local_dir) as rows_path:
+        refuse_other_code(rows_path, code)
+        command = [sys.executable, "-m", "src.eval.runner", "--system", "OURS",
+                   "--benchmark", benchmark, "--split", split,
+                   "--generator", settings.READER, "--output", str(rows_path), "--resume"]
+        print(f"[ablation] THESIS_OURS_ABLATION={arm} " + " ".join(command), flush=True)
+        returncode = run(command, cwd=str(Path(__file__).resolve().parents[1]), env=env).returncode
+        if returncode:
+            raise SystemExit(f"[ablation] {arm} {benchmark}: the runner exited {returncode}; the rows so far "
+                             "are kept for --resume")
+    if rows_path != out:
+        _copy_whole(rows_path.with_suffix(".summary.json"), summary)
+    print(f"[ablation] {arm} {benchmark}: complete, rows and summary in {cell_bank}")
+
+
 def build_own_trees(benchmark: str, lockfile: Path = Path("requirements.lock"), check_env=None,
                     generator: str | None = None) -> dict:
     """Build ours' own trees for a scored benchmark's units holding a document under M4's
@@ -1348,6 +1421,12 @@ def main() -> None:
                    help="Write rows here and copy them to Drive every 5 minutes (a cell that may outlive a session).")
     s.add_argument("--generator", default=None,
                    help="A cell of the generator sweep: one of ours/config.py SWEEP_GENERATORS.")
+    a = sub.add_parser("ablation", help="One cell of the ablation: an arm of the full round's model, through the runner.")
+    a.add_argument("--arm", required=True, choices=sorted(settings.ABLATIONS))
+    a.add_argument("--benchmark", required=True, choices=FULL_BENCHMARKS)
+    a.add_argument("--bank", type=Path, required=True, help=f"The ablation's bank, .../outputs/{ABLATION_BANK}.")
+    a.add_argument("--local-dir", type=Path, default=None,
+                   help="Write rows here and copy them to Drive every 5 minutes (a cell that may outlive a session).")
     t = sub.add_parser("trees", help="Build ours' own trees for a scored benchmark, summariser and mpnet only.")
     t.add_argument("--benchmark", required=True, choices=SCORED_BENCHMARKS + FULL_BENCHMARKS)
     t.add_argument("--lockfile", type=Path, default=Path("requirements.lock"))
@@ -1406,6 +1485,9 @@ def main() -> None:
         return
     if args.command == "scored":
         scored_cell(args.benchmark, args.bank, args.local_dir, generator=args.generator)
+        return
+    if args.command == "ablation":
+        ablation_cell(args.arm, args.benchmark, args.bank, args.local_dir)
         return
     if args.command == "templates":
         check_templates()

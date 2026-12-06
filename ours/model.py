@@ -389,7 +389,10 @@ class Aspect:
 
 
 def decompose(question, ask):
-    """One reader call splits the question into aspects; (aspects, parse failed)."""
+    """One reader call splits the question into aspects; (aspects, parse failed). With
+    DECOMPOSE off (an ablation), the question is its one aspect and nothing is asked."""
+    if not settings.DECOMPOSE:
+        return [Aspect("main", question, 1.0)], False
     reply = ask(settings.DECOMPOSE_PROMPT, f"Question: {question}",
                 settings.DECOMPOSE_MAX_TOKENS)
     parsed = parse_aspects(reply, question)
@@ -473,8 +476,12 @@ def choose_aspects(aspects, question):
 
 
 def add_views(aspects, ask):
-    """Two retrieval views per aspect: a paraphrase and a HyDE passage."""
+    """Two retrieval views per aspect: a paraphrase and a HyDE passage. With VIEWS off (an
+    ablation), one: the aspect's own words, and nothing is asked."""
     for a in aspects:
+        if not settings.VIEWS:
+            a.views = [a.text]
+            continue
         paraphrase = ask(settings.PARAPHRASE_PROMPT, f"Query: {a.text}",
                          settings.PARAPHRASE_MAX_TOKENS).strip()
         hyde = ask(settings.HYDE_PROMPT, f"Question: {a.text}",
@@ -568,14 +575,17 @@ def view_candidates(index, view_text, view_vector, aspect_text, focus=None, seco
 
 
 def collapsed_candidates(index, view_vector, view_bm25, focus=None, second_vector=None):
-    """Dense search over every node and BM25 over the leaves, fused; summaries expand to leaves."""
+    """Dense search over every node and BM25 over the leaves, fused; summaries expand to leaves.
+    With TREE off (an ablation), the dense search covers the leaves alone."""
     depth = settings.FLAT_TREE_TOP_K_PER_VIEW
-    dense = _dense_ranking(index.node_vectors, view_vector, depth, focus)
+    # Leaves come first in search order, so the first len(chunks) rows are the leaves.
+    searched = None if settings.TREE else len(index.chunks)
+    dense = _dense_ranking(index.node_vectors[:searched], view_vector, depth, focus)
     # BM25 covers leaves only, and leaf i is search position i.
     sparse = [i for i in _best(view_bm25, depth) if view_bm25[i] > 0]
     rankings = [dense, sparse]
     if second_vector is not None:
-        rankings.append(_dense_ranking(index.second_vectors, second_vector, depth, focus))
+        rankings.append(_dense_ranking(index.second_vectors[:searched], second_vector, depth, focus))
     best: dict = {}
     for position, score in rrf(rankings)[:depth]:
         node = index.node_ids[position]
@@ -591,7 +601,7 @@ def _dense_ranking(vectors, view_vector, depth, focus):
     scores = vectors @ view_vector
     if focus is None:
         return _best(scores, depth)
-    allowed = np.flatnonzero(focus.nodes)
+    allowed = np.flatnonzero(focus.nodes[: len(vectors)])
     return allowed[_best(scores[allowed], depth)].tolist()
 
 
@@ -623,8 +633,9 @@ def expand_summary(index, node, view_vector, depth=0, focus=None):
 
 
 def multi_branch_candidates(index, view_vector, view_bm25, focus=None):
-    """Walk down from the top keeping several branches alive; collect leaves at the ends."""
-    if not index.top_nodes:
+    """Walk down from the top keeping several branches alive; collect leaves at the ends. With
+    TREE off (an ablation), there is no tree to walk."""
+    if not settings.TREE or not index.top_nodes:
         return []
     frontier = _hybrid_nodes(index, _inside(index, index.top_nodes, focus), view_vector, view_bm25)
     frontier = frontier[: settings.MULTI_BRANCH_TOP_K_DEPTH_1]
@@ -710,7 +721,10 @@ class LeafBM25:
 
 
 def bm25_scores(index, text, focus=None):
-    """BM25 score of every leaf for a text; with a focus, nothing outside it scores."""
+    """BM25 score of every leaf for a text; with a focus, nothing outside it scores. With BM25
+    off (an ablation), no leaf scores, so every search ranks by its dense leg alone."""
+    if not settings.BM25:
+        return np.zeros(len(index.chunks))
     scores = np.asarray(index.bm25.get_scores(tokenize(text)), dtype=float)
     # Leaves come first in search order, so the focus's first entries are the leaves.
     return scores if focus is None else scores * focus.nodes[: len(scores)]
@@ -737,7 +751,10 @@ def hybrid_order(keys, dense, sparse):
 
 
 def apply_structure(index, scored, aspect_text):
-    """At most 3 leaves per section, a bias for sections titled like the aspect, then neighbours."""
+    """At most 3 leaves per section, a bias for sections titled like the aspect, then neighbours.
+    With SECTIONS off (an ablation), none of them: the leaves as scored."""
+    if not settings.SECTIONS:
+        return _ranked(dict(scored))
     kept, per_section = [], {}
     for leaf, score in scored:
         key = index.section[leaf]
@@ -889,14 +906,15 @@ def cover_targets(groups, targets, search):
 
 
 def aspect_pool(index, view_rankings):
-    """Union of the views' candidates (best score kept), at most 4 leaves per RAPTOR cluster."""
+    """Union of the views' candidates (best score kept), at most 4 leaves per RAPTOR cluster.
+    With TREE off (an ablation), there are no clusters: every leaf is its own."""
     best: dict = {}
     for ranking in view_rankings:
         for leaf, score in ranking:
             best[leaf] = max(best.get(leaf, 0.0), score)
     pool, per_cluster = [], {}
     for leaf, score in _ranked(best):
-        cluster = index.cluster[leaf]
+        cluster = index.cluster[leaf] if settings.TREE else leaf
         if per_cluster.get(cluster, 0) < settings.MAX_CHUNKS_PER_RAPTOR_CLUSTER:
             per_cluster[cluster] = per_cluster.get(cluster, 0) + 1
             pool.append((leaf, score))
@@ -909,6 +927,14 @@ def rerank(index, query, leaves):
         return []
     scores = cross_encoder_scores(query, [headed_text(index, i) for i in leaves])
     return sorted(zip(leaves, scores), key=lambda x: (-x[1], x[0]))
+
+
+def rank_pool(index, query, pool):
+    """A holder's ranking: its pool reranked against the query. With RERANK off (an
+    ablation), the pool as the fused searches ordered it, with their scores."""
+    if not settings.RERANK:
+        return list(pool)
+    return rerank(index, query, [leaf for leaf, _ in pool])
 
 
 @functools.lru_cache(maxsize=1)
@@ -973,19 +999,20 @@ def merge_and_backfill(rankings, quotas):
 
 
 def orientation(index, groups, chunk_tokens):
-    """Per aspect: section titles, then parent summaries, within 15% of the context."""
+    """Per aspect: section titles, then parent summaries, within 15% of the context. An
+    ablation takes the titles out with SECTIONS, the summaries with TREE."""
     allowance = (chunk_tokens * settings.SUMMARY_CONTEXT_TOKEN_RATIO
                  / settings.CHUNK_CONTEXT_TOKEN_RATIO)
     used, seen, out = 0, set(), []
     for leaves in groups:
         wanted = []
-        for leaf in leaves:
+        for leaf in leaves if settings.SECTIONS else ():
             key = index.section[leaf]
             if key not in seen:
                 seen.add(key)
                 wanted.append(("title", key, index.section_title[key]))
         n_summaries = 0
-        for leaf in leaves:
+        for leaf in leaves if settings.TREE else ():
             ancestors = _ancestors(index, leaf)
             for node in ancestors[: settings.MAX_ANCESTOR_SUMMARIES_PER_CHUNK_GROUP]:
                 if node in seen or n_summaries >= settings.MAX_PARENT_SUMMARIES_PER_ASPECT:
@@ -1213,15 +1240,47 @@ def _unit_type(layer):
     return {0: "chunk", 1: "summary_low", 2: "summary_mid"}.get(layer, "summary_high")
 
 
-def code_fingerprint():
-    """Short sha256 of this file and config.py, line endings normalised."""
+@functools.lru_cache(maxsize=None)
+def code_fingerprint(arm=None):
+    """Short sha256 of this file and config.py, line endings normalised; with an ablation's
+    arm, the arm's name too, so an arm's rows carry a code of their own."""
     digest = hashlib.sha256()
     for path in (Path(__file__), Path(settings.__file__)):
         digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    if arm:
+        digest.update(b"\0ablation=" + arm.encode("utf-8"))
     return digest.hexdigest()[:16]
 
 
-CODE_FINGERPRINT = code_fingerprint()
+def ablation_settings(arm):
+    """The settings an ablation's arm runs with (ours/config.py ABLATIONS), its name included."""
+    if arm not in settings.ABLATIONS:
+        raise SystemExit(f"OURS REFUSED: unknown ablation {arm!r}; the arms are "
+                         f"{', '.join(sorted(settings.ABLATIONS))} (ours/config.py ABLATIONS)")
+    return {"ABLATION": arm, **settings.ABLATION_COMMON, **settings.ABLATIONS[arm]}
+
+
+# The arm the runner's environment names (THESIS_OURS_ABLATION), applied before anything runs.
+if settings.ABLATION:
+    for _name, _value in ablation_settings(settings.ABLATION).items():
+        setattr(settings, _name, _value)
+
+# The model's code, whatever arm this process runs; the code this process's rows carry.
+BASE_FINGERPRINT = code_fingerprint()
+CODE_FINGERPRINT = code_fingerprint(settings.ABLATION or None)
+
+
+def current_code():
+    """The code the rows carry: the model's, or the arm's while an ablation's settings hold."""
+    return code_fingerprint(settings.ABLATION) if settings.ABLATION else BASE_FINGERPRINT
+
+
+def reader_prompts():
+    """The reader's prompt and its second asking's: with the reasoning line, or, with
+    REASON_FIRST off (an ablation), without it."""
+    if settings.REASON_FIRST:
+        return settings.READER_PROMPT, settings.READER_REASK_PROMPT
+    return settings.ANSWER_PROMPT, settings.REASK_PROMPT
 
 
 def check_model_revisions(generator=None):
@@ -1287,6 +1346,14 @@ def short_documents(items, m4):
                    for doc in walk_corpus(Path(td)))
 
 
+def every_document_short(items, m4):
+    """True when M4's filter leaves none of a unit's documents: M4's own walk, with its own
+    filter, over the corpus laid out as M4 lays it out, finds nothing to chunk."""
+    with tempfile.TemporaryDirectory(prefix="OURS_short_") as td:
+        m4._write_corpus_layout(items, Path(td))
+        return not any(True for _ in walk_corpus(Path(td), min_chars=m4.config.m4.chunker.min_chars_per_doc))
+
+
 # =========================================================================
 # The system the runner calls
 # =========================================================================
@@ -1339,12 +1406,39 @@ class OursSystem(BaseSystem):
         if not self._revisions_checked:
             check_model_revisions(self.config.generation.model)
             self._revisions_checked = True
+        if settings.M4_EVIDENCE:
+            self.index_m4_evidence(items)
+            return
         self._tree_system, self._n_short_documents = self.tree_for(items)
+        # An ablation's arm reads the full round's own trees, never one of its own.
+        if settings.ABLATION and not self._tree_system.substrate_warm_path(items):
+            raise SystemExit(
+                f"OURS REFUSED: ablation {settings.ABLATION}: no tree of the full round for this unit "
+                f"in {paths.cache_dir()}. The arms read the trees the full round built "
+                "(THESIS_CACHE_DIR = .../thesis_rag/cache_ours_full); nothing was built.")
         # (a) M4's own code: lays out the corpus, computes its cache key, and
         # loads the tree or builds it.
         self._tree_system.index_items(items)
         self.chunks = self._tree_system.chunks
         self.build_index(items)
+        self._indexed = True
+
+    def index_m4_evidence(self, items) -> None:
+        """The fairness arm: M4's own tree for the unit, as M4's own cell read it (M4's cache
+        key, the host's topology stack, M4's filter), loaded and never built. A corpus every
+        document of which M4's filter leaves out has no tree; M4 indexes nothing for it."""
+        m4 = self._m4
+        m4.topology_env_override = None
+        if not m4.substrate_warm_path(items) and not every_document_short(items, m4):
+            raise SystemExit(
+                f"OURS REFUSED: the fairness arm reads M4's own trees, and {paths.cache_dir()} holds "
+                "none for this unit (THESIS_CACHE_DIR = .../thesis_rag/cache_baselines_full, where M4's "
+                "full cells built theirs); nothing was built.")
+        m4.index_items(items)
+        self._tree_system = m4
+        self._n_short_documents = short_documents(items, m4)
+        self.chunks = m4.chunks
+        self._tree_index = None
         self._indexed = True
 
     def build_index(self, items) -> None:
@@ -1374,16 +1468,35 @@ class OursSystem(BaseSystem):
     def resolved_components(self):
         """M4's components plus the reranker, for the run summary."""
         resolved = self._tree_system.resolved_components
-        return None if resolved is None else replace(resolved, reranker_id=settings.RERANKER)
+        # The fairness arm reranks nothing: M4's components as they are.
+        if resolved is None or settings.M4_EVIDENCE:
+            return resolved
+        return replace(resolved, reranker_id=settings.RERANKER)
 
     def retrieve(self, query, k=None):
         """The evidence chunks for a question, in prompt order."""
+        if settings.M4_EVIDENCE:
+            return self._m4.retrieve(query, k=k)
         retrieved = self.prepare(query).retrieved
         return retrieved[:k] if k else retrieved
 
+    def prepare_m4_evidence(self, query, k=None) -> PreparedQuery:
+        """The fairness arm's steps 1-9: M4's own retrieval and prompt, under the reader's
+        prompt (ours' answer step), one call so far."""
+        prepared = self._m4.prepare(query, k=k)
+        system_prompt = reader_prompts()[0]
+        prepared.system_prompt = system_prompt
+        prepared.n_input_tokens = count_tokens(system_prompt + "\n" + prepared.user_prompt)
+        prepared.extra.update({"ours_n_llm_calls": 1, "ours_code": current_code(),
+                               "ours_ablation": settings.ABLATION,
+                               "ours_tree_cache_hit": self._m4.tree_cache_hit,
+                               "ours_n_short_documents": self._n_short_documents})
+        return prepared
+
     def answer(self, query, k=None):
         """Steps 1-9, the reader's reasoned answer to their prompt, then step 10."""
-        prepared = self.prepare(query, k=k)
+        prepared = (self.prepare_m4_evidence(query, k=k) if settings.M4_EVIDENCE
+                    else self.prepare(query, k=k))
         # The baselines' own prompt on the same evidence: for the report, never
         # the answer, and not one of the system's calls; asked only with
         # PLAIN_ANSWER on (off in v20.1 and v20.2, on from v20.3). It shares no
@@ -1400,7 +1513,7 @@ class OursSystem(BaseSystem):
         reply, more_calls = first, 0
         reasked = settings.REASK_REFUSALS and is_abstention(first)
         if reasked:
-            reasoning = models.generate(system_prompt=settings.READER_REASK_PROMPT,
+            reasoning = models.generate(system_prompt=reader_prompts()[1],
                                         user_prompt=prepared.user_prompt,
                                         cfg=self.config.generation)
             reply = final_answer(reasoning)
@@ -1443,12 +1556,16 @@ class OursSystem(BaseSystem):
         # Step 1: aspects and their views; every text embedded in one call.
         aspects, parse_failed = decompose(query, ask)
         add_views(aspects, ask)
-        texts = [view for a in aspects for view in a.views] + [query]
+        texts, spans = [], []
+        for a in aspects:
+            spans.append((len(texts), len(texts) + len(a.views)))
+            texts += a.views
+        texts.append(query)
         vectors, seconds = embed_query(texts)
-        view_vectors = [vectors[2 * i: 2 * i + 2] for i in range(len(aspects))]
+        view_vectors = [vectors[start:end] for start, end in spans]
         question_vector = vectors[-1]
-        view_seconds = [seconds[2 * i: 2 * i + 2] if seconds is not None else (None, None)
-                        for i in range(len(aspects))]
+        view_seconds = [seconds[start:end] if seconds is not None else [None] * (end - start)
+                        for start, end in spans]
         question_second = seconds[-1] if seconds is not None else None
 
         # Each aspect searches the sources it names, or else the question's.
@@ -1458,11 +1575,12 @@ class OursSystem(BaseSystem):
 
         # Step 2: aspect scores. The paraphrase view is searched here once; step 4 reads
         # the same search (v20.1).
+        # With RERANK off (an ablation), no aspect has a confidence.
         searched = []
-        for a, (paraphrase_vector, _), (paraphrase_second, _) in zip(aspects, view_vectors, view_seconds):
-            searched.append(paraphrase_search(index, a, paraphrase_vector, paraphrase_second))
-            a.confidence = preliminary_confidence(index, a, paraphrase_vector, paraphrase_second,
-                                                  searched=searched[-1])
+        for a, vecs, secs in zip(aspects, view_vectors, view_seconds):
+            searched.append(paraphrase_search(index, a, vecs[0], secs[0]))
+            a.confidence = (preliminary_confidence(index, a, vecs[0], secs[0], searched=searched[-1])
+                            if settings.RERANK else 0.0)
         score_aspects(aspects)
 
         # Step 3: budgets.
@@ -1481,12 +1599,12 @@ class OursSystem(BaseSystem):
                 views.append(view_candidates(index, a.text, own_vectors[n], a.text, a.focus,
                                              second_vector=None if own_seconds is None else own_seconds[n]))
             pool = aspect_pool(index, views)
-            rankings.append(rerank(index, a.text, [leaf for leaf, _ in pool]))
+            rankings.append(rank_pool(index, a.text, pool))
 
         # Step 6: the untouched question as the protected global view.
         pool = aspect_pool(index, [view_candidates(index, query, question_vector, query,
                                                    second_vector=question_second)])
-        rankings.append(rerank(index, query, [leaf for leaf, _ in pool]))
+        rankings.append(rank_pool(index, query, pool))
 
         # Step 7: merge and backfill.
         groups = merge_and_backfill(
@@ -1497,7 +1615,7 @@ class OursSystem(BaseSystem):
             focus = focus_on(index, leaves)
             found = aspect_pool(index, [view_candidates(index, query, question_vector, query, focus,
                                                         second_vector=question_second)])
-            return rerank(index, query, [leaf for leaf, _ in found])
+            return rank_pool(index, query, found)
 
         n_placed = cover_targets(groups, search_targets(index, query), search_target)
         aspect_groups, global_group = groups[:-1], groups[-1]
@@ -1558,19 +1676,24 @@ class OursSystem(BaseSystem):
             "ours_named_sources": named_sources(index, query),
             "ours_named_dates": named_dates(query) if index.source_names else [],
             "ours_n_chunks_placed": n_placed,
-            "ours_code": CODE_FINGERPRINT,
+            "ours_code": current_code(),
             "ours_reranker_revision": settings.RERANKER_REVISION,
         }
+        if settings.ABLATION:
+            extra["ours_ablation"] = settings.ABLATION
+        system_prompt = reader_prompts()[0]
         return PreparedQuery(
             query=query,
             retrieved=retrieved,
             packed=packed,
             scoring_ranking=scoring,
-            system_prompt=settings.READER_PROMPT,
+            system_prompt=system_prompt,
             user_prompt=user_prompt,
             evidence_tokens=count_tokens(context),
-            n_input_tokens=count_tokens(settings.READER_PROMPT + "\n" + user_prompt),
-            n_retrieval_calls=(3 if settings.QUESTION_VIEW else 2) * len(aspects) + 1,
+            n_input_tokens=count_tokens(system_prompt + "\n" + user_prompt),
+            # Each view of each aspect, the question view if on, then the global view.
+            n_retrieval_calls=(sum(len(a.views) for a in aspects)
+                               + (len(aspects) if settings.QUESTION_VIEW else 0) + 1),
             prepare_s=self._now() - t0,
             extra=extra,
         )

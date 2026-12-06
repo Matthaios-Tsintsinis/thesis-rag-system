@@ -14,8 +14,10 @@ import numpy as np
 
 from scripts import report_ours as ro
 
-# v20.3's fingerprint (ours/model.py + ours/config.py, line endings normalised).
+# v20.3's fingerprint (ours/model.py + ours/config.py, line endings normalised), and v20.4's
+# (v20.3 plus the ablation's switches, all on unless an arm is named).
 V20_3 = "008fc330608cf24c"
+V20_4 = "ed08e13ddd4a443f"
 
 
 def _row(qid, answer, retr=None, map10=None, hit=None, mrr=0.0, meta=None):
@@ -137,11 +139,12 @@ class TestOursCellGates(unittest.TestCase):
         self.assertEqual(ro.SAME_OUTPUTS.get(CODE_FINGERPRINT, CODE_FINGERPRINT), latest)
 
     def test_speed_only_code_answers_to_a_frozen_round(self):
-        # v20.1 (speed), v20.2 (the generator sweep, the reader's path unchanged), then v20.3
-        # (the plain answer on again: with it on, the rows are v20's, the plain answer included).
+        # v20.1 (speed), v20.2 (the generator sweep, the reader's path unchanged), v20.3 (the
+        # plain answer on again: with it on, the rows are v20's, the plain answer included), then
+        # v20.4 (the ablation's switches, all on unless an arm is named).
         self.assertEqual(ro.SAME_OUTPUTS, {"4fa3bb8d36c3ddb7": "e77ef1d48101c109",
                                            "c3a2b90fd8db1fcb": "e77ef1d48101c109",
-                                           V20_3: "e77ef1d48101c109"})
+                                           V20_3: "e77ef1d48101c109", V20_4: "e77ef1d48101c109"})
         self.assertLessEqual(set(ro.SAME_OUTPUTS.values()), set(ro.FROZEN_CODE.values()))
         # A round's rows still carry the fingerprint frozen for it, not the faster code's.
         rows = {"multihop_rag": [{"metadata": {"ours_code": "4fa3bb8d36c3ddb7"}}]}

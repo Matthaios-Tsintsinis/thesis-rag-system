@@ -2,6 +2,8 @@
 the prompts, and the pinned models. Development may change any of them on
 held-out data; the scored cells run with the values frozen here."""
 
+import os
+
 # --- Models ---------------------------------------------------------------
 
 # One model plays every LLM role: reader, aspects, paraphrases, HyDE, and
@@ -101,6 +103,12 @@ FULL_DATE = (
 
 # --- Step 1: aspects and views --------------------------------------------
 
+# The switches the ablation turns off (v20.4; see ABLATIONS at the end). On, the model is the
+# full round's. DECOMPOSE: one call splits the question into aspects; off, the question is
+# its one aspect, "main". VIEWS: each aspect searches under a paraphrase and a HyDE passage;
+# off, under its own words alone.
+DECOMPOSE = True
+VIEWS = True
 MAX_ASPECTS = 3
 MIN_ASPECT_IMPORTANCE = 0.25
 DECOMPOSE_MAX_TOKENS = 220
@@ -118,6 +126,10 @@ QUESTION_VIEW = False
 ASPECT_IMPORTANCE_WEIGHT = 0.5
 RETRIEVAL_CONFIDENCE_WEIGHT = 0.5
 PRELIMINARY_RERANK_TOP_K = 10
+# The cross-encoder (an ablation switch, v20.4): it gives each aspect its confidence and
+# orders every holder's pool. Off, no aspect has a confidence (its score is its importance's
+# share) and each pool keeps the order the fused searches gave it.
+RERANK = True
 
 # --- Step 3: budgets ------------------------------------------------------
 
@@ -129,6 +141,15 @@ MAX_CHUNKS_PER_ASPECT = 8
 
 # --- Step 4: candidates for one view --------------------------------------
 
+# Ablation switches (v20.4), one axis or search leg each. TREE, the semantic axis: the
+# collapsed search over the tree's summaries, the walk down the tree, the cap per RAPTOR
+# cluster and the parent summaries in the orientation; off, the leaves alone are searched.
+# SECTIONS, the structural axis: the cap per section, the bias for a section titled like the
+# aspect, the neighbouring leaves and the section titles in the orientation; off, none of
+# them. BM25: the keyword leg of every search; off, the dense leg alone ranks.
+TREE = True
+SECTIONS = True
+BM25 = True
 FLAT_TREE_TOP_K_PER_VIEW = 50
 MAX_DESCENDANT_CHUNKS_FOR_DIRECT_EXPANSION = 50
 MAX_CHILDREN_TO_FOLLOW_FROM_BROAD_SUMMARY = 2
@@ -276,6 +297,9 @@ REASON_LINE = (
 )
 READER_PROMPT = ANSWER_PROMPT + " " + REASON_LINE
 READER_REASK_PROMPT = REASK_PROMPT + " " + REASON_LINE
+# An ablation switch (v20.4): off, the reader is asked ANSWER_PROMPT and, for a refusal,
+# REASK_PROMPT, with no reasoning line; its reply is read as before.
+REASON_FIRST = True
 
 # The plain answer (development v14): the baselines' answer prompt, asked once on ours'
 # evidence and saved as ours_plain_answer for the report's answer-step table; never the
@@ -361,3 +385,41 @@ NUMBER_WORDS = frozenset({
     "july", "august", "september", "october", "november", "december",
 })
 OPTION_STOPWORDS = frozenset({"a", "an", "the", "of", "in", "on", "at", "to", "by", "for", "and"})
+
+# --- The ablation (v20.4; the operator, 2026-12-07) -------------------------
+
+# Each arm is the full round's model with one part taken out, run on HotpotQA's whole dev set
+# (the fairness arm on NarrativeQA's test split too) and compared with the full round's rows on
+# the same questions. The runner's environment names the arm (THESIS_OURS_ABLATION, set by
+# `dev_ours ablation` for the runner alone); unset, nothing below applies and every switch above
+# is on. ours/model.py applies the arm's settings as it is imported, and the arm enters the code
+# fingerprint, so an arm's rows never pass for the model's.
+ABLATION = os.environ.get("THESIS_OURS_ABLATION", "")
+ABLATIONS = {
+    # The intent axis: the question as its one aspect.
+    "no_decomposition": {"DECOMPOSE": False},
+    # The paraphrase and HyDE views: each aspect searched under its own words.
+    "no_views": {"VIEWS": False},
+    # The cross-encoder; the aspect confidence it gives is not shown either.
+    "no_reranker": {"RERANK": False, "PASS_RETRIEVAL_CONFIDENCE_TO_LLM": False},
+    # The semantic axis: the leaves alone.
+    "no_tree": {"TREE": False},
+    # The structural axis: no sections.
+    "no_sections": {"SECTIONS": False},
+    # The keyword leg of every search.
+    "no_bm25": {"BM25": False},
+    # M4's embedder (mpnet, which made the tree) in the design's (bge-m3) place.
+    "m4_embedder": {"SECOND_EMBEDDER_MODE": "off"},
+    # The answer step, a part at a time.
+    "no_reasoning": {"REASON_FIRST": False},
+    "no_reask": {"REASK_REFUSALS": False},
+    "no_cut": {"SHORT_ANSWER": False},
+    # The fairness arm: M4's own evidence (its retrieval and prompt, on its own trees) read by
+    # ours' answer step, so ours and M4 differ in their evidence alone.
+    "m4_evidence": {"M4_EVIDENCE": True},
+}
+# Every arm: the plain answer is the full round's control and is not asked again (it changes
+# no other call), which saves about 7 % of a cell.
+ABLATION_COMMON = {"PLAIN_ANSWER": False}
+# The fairness arm's switch; off but in that arm.
+M4_EVIDENCE = False
