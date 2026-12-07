@@ -219,9 +219,32 @@ class TestEndToEnd(unittest.TestCase):
             self.assertIn(title, text)
         self.assertIn("NarrativeQA by story", text)
         # The story-level rows say so and count the stories.
-        story_rows = [line for line in text.splitlines() if " story " in line and "narrativeqa_test" in line]
+        story_rows = [line for line in text.splitlines()
+                      if " story " in line and "narrativeqa_test" in line and not line.startswith("  differs")]
         self.assertTrue(story_rows)
         self.assertTrue(all("     3 " in line for line in story_rows))
+        # ADDENDUM 9: the registered per-question test decides; the story level is printed beside it,
+        # with the count of NarrativeQA verdicts the two share (one declared, four exploratory, three plain).
+        self.assertIn("The per-question tests above are the registered ones (ADDENDUM 7) and decide (ADDENDUM 9)",
+                      text)
+        self.assertNotIn("read NarrativeQA here", text)
+        agree = [line for line in text.splitlines() if line.startswith("NarrativeQA verdicts")]
+        self.assertEqual(len(agree), 1)
+        self.assertTrue(agree[0].endswith(" of 8."), agree[0])
+
+    def test_the_agreement_names_each_verdict_the_tests_do_not_share(self):
+        from scripts.report_full import narrativeqa_agreement
+        fams = {"f": ("t", [None, None, None], False, [None, object(), object()])}
+        declared = {"f": [{"name": "h", "verdict": "SUPPORTED"}, {"name": "a", "verdict": "SUPPORTED"},
+                          {"name": "b", "verdict": "NOT SUPPORTED"}]}
+        clustered = {"f": [{"name": "h", "verdict": "SUPPORTED"}, {"name": "a", "verdict": "NOT SUPPORTED"},
+                           {"name": "b", "verdict": "NOT SUPPORTED"}]}
+        lines = narrativeqa_agreement(fams, declared, clustered)
+        self.assertEqual(lines[0], "NarrativeQA verdicts the per-question and story-level tests share: 1 of 2.")
+        self.assertEqual(lines[1], "  differs: a: per question SUPPORTED, by story NOT SUPPORTED")
+        self.assertEqual(narrativeqa_agreement({"f": ("t", [None], False, [None])},
+                                               {"f": [{"name": "h", "verdict": "SUPPORTED"}]},
+                                               {"f": [{"name": "h", "verdict": "SUPPORTED"}]}), [])
 
     def test_a_bank_missing_a_question_is_refused(self):
         path = self.root / "p11_full" / "hotpotqa_full_M3_validation.jsonl"

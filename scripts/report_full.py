@@ -12,10 +12,11 @@ bank: ours_v20_full (ours, Llama), p11_full (the baselines, Llama), p10_full (th
          corpora, and by question type; NarrativeQA by kind.
   stats  STATS_FULL.txt into --out. Ours against M1-M4 under the same reader (Llama), paired, the
          grid's tests (sign-flip permutation, percentile bootstrap, 10,000 each, seed 12345, Holm).
-         NarrativeQA by story (the questions of a story resampled and sign-flipped together, the
-         SE cluster-robust), the per-question test beside it; HotpotQA per question (a corpus per
-         question). The declared comparison carried over (NarrativeQA answer, ours vs M2,
-         directional); the exploratory family (ours vs M1-M4 on four measures, Holm m = 16); ours'
+         NarrativeQA per question, the registered test, which decides (ADDENDUM 9), and by story
+         beside it with equal weight (the questions of a story resampled and sign-flipped together,
+         the SE cluster-robust), with the count of verdicts the two tests share; HotpotQA per
+         question (a corpus per question). The declared comparison carried over (NarrativeQA
+         answer, ours vs M2, directional); the exploratory family (ours vs M1-M4 on four measures, Holm m = 16); ours'
          plain answer against M2-M4 (the evidence under one prompt, Holm m = 6); HotpotQA's
          family again on the untouched 6,105 (Holm m = 12).
 
@@ -409,6 +410,24 @@ def families(cells: dict, hotpot_keep=None) -> dict:
     return out
 
 
+def narrativeqa_agreement(fams: dict, declared: dict, clustered: dict) -> list[str]:
+    """How many NarrativeQA verdicts the registered per-question test and the story-level test
+    share, and each one they do not, as the two families computed them."""
+    pairs = []
+    for k, (_title, tests, _d, cls) in fams.items():
+        by_name = {r["name"]: r for r in clustered[k]}
+        for row, cl in zip(declared[k], cls):
+            if cl is not None:
+                pairs.append((row["name"], row["verdict"], by_name[row["name"]]["verdict"]))
+    if not pairs:
+        return []
+    differ = [p for p in pairs if p[1] != p[2]]
+    lines = [f"NarrativeQA verdicts the per-question and story-level tests share: "
+             f"{len(pairs) - len(differ)} of {len(pairs)}."]
+    lines += [f"  differs: {name}: per question {q}, by story {s}" for name, q, s in differ]
+    return lines + [""]
+
+
 def stats(cells: dict, out: Path, hotpot_keep=None) -> list[dict]:
     """Every family per question, then the families with a NarrativeQA test by story; one seeded
     stream for the first pass and one for the second, as report_ours."""
@@ -432,8 +451,11 @@ def stats(cells: dict, out: Path, hotpot_keep=None) -> list[dict]:
         lines.append("")
     lines += ["Below, every NarrativeQA comparison resamples and sign-flips whole stories (355; SE cluster-robust, "
               "deff = (SE / per-question SE)^2); HotpotQA's are the per-question tests (a corpus per question). "
-              "The simulation (OURS_VERSIONS \"Full splits\") puts the per-question tests' false positives at 22-53 % "
-              "once a story's questions move together, the story-level ones at 5 %: read NarrativeQA here.", ""]
+              "The per-question tests above are the registered ones (ADDENDUM 7) and decide (ADDENDUM 9); these "
+              "are printed beside them with equal weight. The story-level interval is the sounder one: the "
+              "simulation (OURS_VERSIONS \"Full splits\") puts the per-question tests' false positives at 22-53 % "
+              "once a story's questions move together, the story-level ones at 5 %, and clustered errors are "
+              "the practice for questions sharing a passage (Miller 2024, arXiv:2411.00640).", ""]
     for k, (title, _tests, _d, cls) in fams.items():
         if all(cl is None for cl in cls):
             continue  # no NarrativeQA test in it: the per-question rows above are the family
@@ -445,6 +467,7 @@ def stats(cells: dict, out: Path, hotpot_keep=None) -> list[dict]:
                          f"{r['se']:7.4f} {r['deff']:6.2f} {r['mde']:7.4f} [{r['lo']:+.4f},{r['hi']:+.4f}] "
                          f"{r['p']:7.4f} {r['p_holm']:7.4f}  {r['verdict']}")
         lines.append("")
+    lines += narrativeqa_agreement(fams, declared, clustered)
     text = "\n".join(lines)
     out.mkdir(parents=True, exist_ok=True)
     (out / "STATS_FULL.txt").write_text(text, encoding="utf-8")
