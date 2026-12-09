@@ -381,5 +381,93 @@ class TestTheAblationCell(unittest.TestCase):
                                      run=lambda *a, **k: None)
 
 
+class TestTheArmsTrees(unittest.TestCase):
+    """Every tree an arm will read, checked before its hours; a tree Drive lost is rebuilt by
+    the builder that built the rest, under the same key, into the same cache."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        self.units = [hotpot_unit(0), hotpot_unit(1),
+                      SimpleNamespace(corpus_id="short", corpus=short_unit().corpus)]
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _trees(self, arm, cache, build=False, units=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            counts = dev_ours.ablation_trees(arm, "hotpotqa_full", build=build, units=units or self.units,
+                                             check_env=lambda lockfile: None)
+        return counts, out.getvalue()
+
+    def test_the_fairness_arm_finds_m4s_missing_tree_and_builds_nothing(self):
+        cache = self.root / dev_ours.BASELINES_FULL_CACHE
+        with ours_fakes(cache, FakeReader(DECOMPOSITIONS, ANSWERS)):
+            RaptorSystem(llama_config()).index_items(hotpot_unit(0).corpus)
+            before = sorted(cache.rglob("manifest.json"))
+            counts, out = self._trees("m4_evidence", cache)
+            self.assertEqual(counts, {"units": 3, "warm": 1, "no_tree_needed": 1, "missing": 1, "built": 0})
+            self.assertIn("hotpot::1: missing", out)
+            self.assertIn("no directory", out)
+            self.assertEqual(sorted(cache.rglob("manifest.json")), before)
+
+    def test_build_makes_m4s_tree_where_the_fairness_arm_reads_it(self):
+        cache = self.root / dev_ours.BASELINES_FULL_CACHE
+        reader = FakeReader(DECOMPOSITIONS, {Q1: "They went to the castle."})
+        with ours_fakes(cache, reader):
+            RaptorSystem(llama_config()).index_items(hotpot_unit(0).corpus)
+            kept = next(cache.rglob("manifest.json"))
+            stamp = kept.stat().st_mtime_ns
+            counts, out = self._trees("m4_evidence", cache, build=True)
+            self.assertEqual(counts["built"], 1)
+            self.assertIn("hotpot::1: built", out)
+            self.assertEqual(kept.stat().st_mtime_ns, stamp)  # a warm tree is never touched
+            # M4's own key: M4 finds it warm, and the arm reads it without refusing.
+            self.assertTrue(RaptorSystem(llama_config()).substrate_warm_path(hotpot_unit(1).corpus))
+            with mock.patch.multiple(settings, **om.ablation_settings("m4_evidence")):
+                system = om.OursSystem(config=llama_config())
+                system.index_items(hotpot_unit(1).corpus)
+            self.assertEqual(self._trees("m4_evidence", cache)[0]["missing"], 0)
+
+    def test_a_partial_directory_says_what_it_lacks(self):
+        cache = self.root / dev_ours.BASELINES_FULL_CACHE
+        with ours_fakes(cache, FakeReader(DECOMPOSITIONS, ANSWERS)):
+            m4 = RaptorSystem(llama_config())
+            m4.index_items(hotpot_unit(1).corpus)
+            manifest = next(cache.rglob("manifest.json"))
+            manifest.unlink()
+            (manifest.parent / "collapsed.index").unlink()
+            counts, out = self._trees("m4_evidence", cache, units=[hotpot_unit(1)])
+            self.assertEqual(counts["missing"], 1)
+            self.assertIn("lacks manifest.json, collapsed.index", out)
+
+    def test_a_removal_reads_and_builds_ours_trees_in_the_full_rounds_cache(self):
+        cache = self.root / dev_ours.FULL_CACHE
+        with ours_fakes(cache, FakeReader(DECOMPOSITIONS, ANSWERS)):
+            om.OursSystem(config=llama_config()).index_items(hotpot_unit(0).corpus)
+            counts, _ = self._trees("no_tree", cache)
+            # The short unit has a tree of its own in the full round (M4's filter lifted).
+            self.assertEqual((counts["warm"], counts["missing"], counts["no_tree_needed"]), (1, 2, 0))
+            counts, _ = self._trees("no_tree", cache, build=True)
+            self.assertEqual(counts["built"], 2)
+            with mock.patch.multiple(settings, **om.ablation_settings("no_tree")):
+                for unit in self.units:
+                    om.OursSystem(config=llama_config()).index_items(unit.corpus)
+
+    def test_the_wrong_cache_arm_or_benchmark_is_refused(self):
+        with ours_fakes(self.root / dev_ours.FULL_CACHE, FakeReader(DECOMPOSITIONS, ANSWERS)):
+            with self.assertRaisesRegex(SystemExit, "cache_baselines_full"):
+                self._trees("m4_evidence", None)
+            with self.assertRaisesRegex(SystemExit, "unknown ablation"):
+                self._trees("no_such", None)
+            with self.assertRaisesRegex(SystemExit, "runs on hotpotqa_full"):
+                dev_ours.ablation_trees("no_tree", "narrativeqa_test", units=self.units)
+            with mock.patch.object(settings, "ABLATION", "no_tree"):
+                with self.assertRaisesRegex(SystemExit, "THESIS_OURS_ABLATION"):
+                    self._trees("no_tree", None)
+            self.assertFalse(any((self.root / dev_ours.FULL_CACHE).rglob("manifest.json")))
+
+
 if __name__ == "__main__":
     unittest.main()

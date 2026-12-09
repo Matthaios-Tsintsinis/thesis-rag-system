@@ -912,6 +912,105 @@ def ablation_cell(arm: str, benchmark: str, bank: Path, local_dir: Path | None =
     print(f"[ablation] {arm} {benchmark}: complete, rows and summary in {cell_bank}")
 
 
+def tree_dir(tree, items):
+    """Where a tree system keeps a unit's tree under its own key, whether or not one is there."""
+    from src.cache import corpus_content_hash
+
+    tree.substrate_warm_path(items)  # resolves the components the key is made of
+    with tempfile.TemporaryDirectory(prefix="tree_dir_") as td:
+        tree._write_corpus_layout(items, Path(td))
+        return tree._cache_dir(corpus_content_hash(Path(td)))
+
+
+def what_it_holds(cdir) -> str:
+    """A missing tree's directory: absent, or the files a complete one has that it lacks."""
+    from src.retrievers.m4_raptor import REQUIRED_FILES
+
+    if not cdir.path.exists():
+        return f"{cdir.path}: no directory"
+    names = {p.name for p in cdir.path.iterdir()}
+    lacks = [n for n in (cdir.manifest_path.name, *REQUIRED_FILES) if n not in names]
+    return f"{cdir.path}: holds {len(names)} files, lacks {', '.join(lacks)}"
+
+
+def ablation_trees(arm: str, benchmark: str, build: bool = False, units=None,
+                   lockfile: Path = Path("requirements.lock"), check_env=None) -> dict:
+    """Every tree an ablation cell will read, checked before its hours; with build, each one
+    missing built.
+
+    An arm never builds a tree: the removals read the full round's (cache_ours_full), the
+    fairness arm M4's own (cache_baselines_full), and a cell stops at the first unit without
+    one. A tree goes missing when Drive loses it: a session that ends after a unit's last
+    answer, before Drive has uploaded the tree, keeps the answers (copied to Drive apart) and
+    loses the tree, and a resumed cell never rebuilds a unit with nothing left to answer
+    (2026-12-10: the fairness arm on NarrativeQA stopped at a story M4 had answered from a
+    502-node tree).
+
+    Per unit: warm; or no tree needed (for the fairness arm, a corpus M4's filter empties,
+    which M4 indexes as nothing); or missing, with what its directory holds. With build, each
+    missing tree is built by the builder that built the rest, under the same key, into the
+    same cache, exactly as the arm's cell looks it up: M4's own (the reader as summariser) for
+    the fairness arm, ours' as the full round built it for a removal. The rebuild is the
+    deterministic one the README's remedy for an interrupted tree relies on, under the pinned
+    stack; the report checks the fairness arm's evidence against M4's own rows."""
+    from ours.model import OursSystem, ablation_settings, check_model_revisions, every_document_short
+    from src import paths
+    from src.eval.runner import BENCHMARK_REGISTRY, assert_environment_pinned
+
+    if settings.ABLATION:
+        raise SystemExit(f"[trees] REFUSED: this process already runs arm {settings.ABLATION} "
+                         "(THESIS_OURS_ABLATION is set); unset it")
+    ablation_settings(arm)
+    if benchmark not in ablation_benchmarks(arm):
+        raise SystemExit(f"[trees] REFUSED: {arm} runs on {' and '.join(ablation_benchmarks(arm))}, "
+                         f"not {benchmark}")
+    fairness = arm == "m4_evidence"
+    wanted = BASELINES_FULL_CACHE if fairness else FULL_CACHE
+    if paths.cache_dir().name != wanted:
+        raise SystemExit(f"[trees] REFUSED: the cache is {paths.cache_dir()}. {arm} reads "
+                         + ("M4's own trees" if fairness else "the full round's trees")
+                         + f": set THESIS_CACHE_DIR to .../thesis_rag/{wanted}")
+    if settings.TREE_BUILD_ENV is None:
+        raise SystemExit("[trees] REFUSED: ours/config.py TREE_BUILD_ENV is unset")
+    if build:
+        (check_env or assert_environment_pinned)(lockfile)
+        check_model_revisions(settings.READER)
+    print(f"[trees] {arm} on {benchmark}: {'checking and building' if build else 'checking'} "
+          f"the trees it reads, cache {paths.cache_dir()}", flush=True)
+    ours = OursSystem(config=generator_config(settings.READER))
+    if units is None:
+        units = BENCHMARK_REGISTRY[benchmark]().iter_eval_units(split=split_of(benchmark))
+    counts = {"units": 0, "warm": 0, "no_tree_needed": 0, "missing": 0, "built": 0}
+    for unit in units:
+        counts["units"] += 1
+        if fairness:
+            tree = ours._m4
+            tree.topology_env_override = None  # as index_m4_evidence looks it up
+        else:
+            tree, _ = ours.tree_for(unit.corpus)
+        if tree.substrate_warm_path(unit.corpus):
+            counts["warm"] += 1
+            continue
+        if fairness and every_document_short(unit.corpus, ours._m4):
+            counts["no_tree_needed"] += 1
+            continue
+        counts["missing"] += 1
+        print(f"[trees] {unit.corpus_id}: missing; {what_it_holds(tree_dir(tree, unit.corpus))}", flush=True)
+        if not build:
+            continue
+        t0 = time.perf_counter()
+        tree.index_items(unit.corpus)
+        if not tree.substrate_warm_path(unit.corpus):
+            raise SystemExit(f"[trees] REFUSED: {unit.corpus_id}: built, but not found warm")
+        counts["built"] += 1
+        print(f"[trees] {unit.corpus_id}: built, {len(tree.chunks)} leaves, "
+              f"{time.perf_counter() - t0:.0f} s", flush=True)
+    print(f"[trees] {arm} on {benchmark}: {counts['units']} units, {counts['warm']} warm, "
+          f"{counts['no_tree_needed']} with no tree to read, {counts['missing']} missing, "
+          f"{counts['built']} built", flush=True)
+    return counts
+
+
 def build_own_trees(benchmark: str, lockfile: Path = Path("requirements.lock"), check_env=None,
                     generator: str | None = None) -> dict:
     """Build ours' own trees for a scored benchmark's units holding a document under M4's
@@ -1427,6 +1526,12 @@ def main() -> None:
     a.add_argument("--bank", type=Path, required=True, help=f"The ablation's bank, .../outputs/{ABLATION_BANK}.")
     a.add_argument("--local-dir", type=Path, default=None,
                    help="Write rows here and copy them to Drive every 5 minutes (a cell that may outlive a session).")
+    at = sub.add_parser("ablation-trees", help="Check every tree an ablation arm reads; --build builds the missing.")
+    at.add_argument("--arm", required=True, choices=sorted(settings.ABLATIONS))
+    at.add_argument("--benchmark", required=True, choices=FULL_BENCHMARKS)
+    at.add_argument("--build", action="store_true",
+                    help="Build each missing tree with the builder, key and cache the arm reads it from.")
+    at.add_argument("--lockfile", type=Path, default=Path("requirements.lock"))
     t = sub.add_parser("trees", help="Build ours' own trees for a scored benchmark, summariser and mpnet only.")
     t.add_argument("--benchmark", required=True, choices=SCORED_BENCHMARKS + FULL_BENCHMARKS)
     t.add_argument("--lockfile", type=Path, default=Path("requirements.lock"))
@@ -1488,6 +1593,12 @@ def main() -> None:
         return
     if args.command == "ablation":
         ablation_cell(args.arm, args.benchmark, args.bank, args.local_dir)
+        return
+    if args.command == "ablation-trees":
+        counts = ablation_trees(args.arm, args.benchmark, build=args.build, lockfile=args.lockfile)
+        if counts["missing"] > counts["built"]:
+            raise SystemExit(f"[trees] {counts['missing'] - counts['built']} trees missing; "
+                             "--build builds them")
         return
     if args.command == "templates":
         check_templates()
